@@ -1,0 +1,98 @@
+# Weekly pull of obra/superpowers into a review PR.
+# Nothing reaches main (and therefore no Claude Code install) until the PR is merged by hand.
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC (07:00/08:00 CH)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: obra/superpowers
+  SYNC_BRANCH: upstream-sync
+  # Files that execute code or change what gets loaded/injected - always review these line by line.
+  RISK_REGEX: '^(hooks/|\.mcp\.json$|\.claude-plugin/|package\.json$|index\.js$|skills/[^/]+/scripts/|skills/using-superpowers/SKILL\.md$)|\.(sh|js|cjs|mjs|ts|py|cmd)$'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream main --tags
+
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          ahead=$(git rev-list --count origin/main..upstream/main)
+          echo "ahead=${ahead}" >> "$GITHUB_OUTPUT"
+          echo "Upstream is ${ahead} commit(s) ahead of main"
+
+      - name: Push upstream state to sync branch
+        if: steps.check.outputs.ahead != '0'
+        run: |
+          # GITHUB_TOKEN cannot push commits touching .github/workflows - fail loudly so it gets a manual look.
+          if git diff --name-only origin/main...upstream/main | grep -q '^\.github/workflows/'; then
+            echo "::error::Upstream changed .github/workflows - sync manually and review those files."
+            exit 1
+          fi
+          git push --force origin "upstream/main:refs/heads/${SYNC_BRANCH}"
+
+      - name: Build PR body
+        if: steps.check.outputs.ahead != '0'
+        run: |
+          base=$(git merge-base origin/main upstream/main)
+          old_ver=$(git show origin/main:.claude-plugin/plugin.json | jq -r .version)
+          new_ver=$(git show upstream/main:.claude-plugin/plugin.json | jq -r .version)
+          risky=$(git diff --name-status "$base" upstream/main | awk '{print $NF" ("$1")"}' | grep -E "$RISK_REGEX" || true)
+          {
+            echo "## Upstream sync: ${old_ver} -> ${new_ver}"
+            echo
+            echo "Commits: ${{ steps.check.outputs.ahead }} | [compare](https://github.com/${UPSTREAM_REPO}/compare/${base}...$(git rev-parse upstream/main))"
+            echo
+            if [ -n "$risky" ]; then
+              echo "### REVIEW REQUIRED - executable / injected files changed"
+              echo '```'
+              echo "$risky"
+              echo '```'
+              echo "Check for: network calls, writes outside the project, reading secrets (~/.ssh, ~/.aws, env), new hooks, prompt-injection in using-superpowers/SKILL.md (it is injected into every session)."
+            else
+              echo "### Low risk - no executable or injected files changed"
+            fi
+            echo
+            echo "### All changed files"
+            echo '<details><summary>show</summary>'
+            echo
+            echo '```'
+            git diff --stat "$base" upstream/main | tail -n 60
+            echo '```'
+            echo '</details>'
+            echo
+            echo "After merge: \`claude plugin marketplace update superpowers-dev\`"
+          } > pr-body.md
+
+      - name: Open or update PR
+        if: steps.check.outputs.ahead != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Upstream sync: $(git show upstream/main:.claude-plugin/plugin.json | jq -r .version)"
+          existing=$(gh pr list --head "$SYNC_BRANCH" --base main --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body-file pr-body.md
+          else
+            gh pr create --head "$SYNC_BRANCH" --base main --title "$title" --body-file pr-body.md
+          fi
